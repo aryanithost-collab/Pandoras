@@ -1106,11 +1106,21 @@ function readNewPin(w){
 }
 async function setPinModal(st, needOld){
   return openModal({ title: `${esc(st.name)} – manager PIN`, dismissible: !!needOld || true,
-    body: `<p style="margin-top:0">Set the <b>manager PIN</b> for <b>${esc(st.name)}</b>. It works on every device for this store.</p>${needOld ? '<label class="fl">Current store PIN</label><input id="p0" class="inp pin" type="password" inputmode="numeric" maxlength="8">' : ''}${pinFields()}`,
+    body: `<p style="margin-top:0">Set the <b>manager PIN</b> for <b>${esc(st.name)}</b>. It works on every device for this store.</p>${st.hasPin ? '<p class="small muted">Other devices of this store will be signed out and need the new PIN.</p>' : ''}${needOld ? '<label class="fl">Current store PIN</label><input id="p0" class="inp pin" type="password" inputmode="numeric" maxlength="8">' : ''}${pinFields()}`,
     buttons: [{ label: 'Cancel', value: false }, { label: 'Save PIN', cls: 'primary', default: true, handler: async w => {
       const pin = readNewPin(w);
       const j = await api('setStorePin', Object.assign({ storeId: st.id, pin, oldPin: needOld ? w.querySelector('#p0').value.trim() : '' }, adminBody()));
-      applyConfig(j); rememberPin(pin, 'manager', st.id); return true; } }] });
+      applyConfig(j); keepToken(j); rememberPin(pin, 'manager', st.id); return true; } }] });
+}
+function keepToken(j){ if(j && j.token && SESSION){ SESSION.token = j.token; SESSION.exp = Date.now() + 59 * DAY; saveSession(); } }
+/* sign out every other device of a store (lost or stolen tablet). Admin: no PIN needed; manager: store PIN. */
+async function signOutStoreDevices(st, asAdmin){
+  const ok = await openModal({ title: `${esc(st.name)} – sign out all devices`,
+    body: `<p style="margin-top:0">Every phone, tablet and computer signed in to <b>${esc(st.name)}</b> will be signed out and will need the store PIN again. ${SESSION && SESSION.role === 'store' && SESSION.storeId === st.id ? 'This device stays signed in.' : ''}</p><p class="small muted">Use this if a device is lost or stolen, or a staff member who knew the PIN has left (then also change the PIN).</p>${asAdmin ? '' : '<label class="fl">Store PIN</label><input id="so" class="inp pin" type="password" inputmode="numeric" maxlength="8">'}<div class="merr"></div>`,
+    buttons: [{ label: 'Cancel', value: false }, { label: 'Sign out all devices', cls: 'redfill', default: true, handler: async w => {
+      const j = await api('signOutStore', Object.assign({ storeId: st.id }, asAdmin ? adminBody() : { pin: w.querySelector('#so').value.trim() }));
+      applyConfig(j); keepToken(j); return true; } }] });
+  if(ok) await act(() => log('—', `All devices signed out: ${st.name}`, { corr: `${asAdmin ? 'Admin' : 'Manager'} signed out all devices of ${st.name}` }), 'All other devices are signed out');
 }
 
 /* ---------------- Sign in (once per device) ---------------- */
@@ -1634,7 +1644,7 @@ function vSettings(){
     </div>
     <div class="panel"><h3 class="sub" style="margin-top:0">PINs & Security</h3>
       <p>Signed in as: <b>${S.role === 'admin' ? 'Main admin (all stores)' : esc(S.store.name) + ' manager'}</b></p>
-      <div class="row"><button class="btn primary" data-act="changeStorePin">Change ${esc(S.store.name)} PIN</button><button class="btn red" data-act="signOut">Sign out this device</button></div>
+      <div class="row"><button class="btn primary" data-act="changeStorePin">Change ${esc(S.store.name)} PIN</button><button class="btn red" data-act="signOut">Sign out this device</button><button class="btn red" data-act="signOutAll">Sign out all ${esc(S.store.name)} devices</button></div>
       <p class="small muted">The main admin PIN is the <b>ADMIN_PIN</b> setting in Netlify (Site configuration → Environment variables). Change it there, then redeploy.</p>
       <label class="fl" style="margin-top:18px">Auto-lock manager mode after</label>
       <select id="autoLock" class="inp" data-act-change="autoLock">${[2,5,10,15,30,60].map(m => `<option value="${m}" ${S.settings.autoLockMin === m ? 'selected' : ''}>${m} minutes of no manager activity</option>`).join('')}</select>
@@ -1678,7 +1688,7 @@ function vCloudPanel(){
 function vStoresPanel(){
   const admin = S.role === 'admin';
   const rows = S.stores.map(x => [`<b>${esc(x.name)}</b>${x.id === S.storeId ? ' <span class="tag ok">Open now</span>' : ''}`, x.active ? '<span class="tag ok">Active</span>' : '<span class="tag bad">Inactive</span>', x.hasPin ? 'Set' : '<span class="flag">Not set</span>',
-    admin ? `<button class="btn sm" data-act="renameStore" data-id="${x.id}">Rename</button> <button class="btn sm" data-act="resetStorePin" data-id="${x.id}">Set PIN</button> ` + (x.id === S.storeId ? '' : x.active ? `<button class="btn sm red" data-act="storeActive" data-id="${x.id}" data-on="0">Deactivate</button>` : `<button class="btn sm green" data-act="storeActive" data-id="${x.id}" data-on="1">Reactivate</button>`) : '—']);
+    admin ? `<button class="btn sm" data-act="renameStore" data-id="${x.id}">Rename</button> <button class="btn sm" data-act="resetStorePin" data-id="${x.id}">Set PIN</button> <button class="btn sm red" data-act="signOutStore" data-id="${x.id}">Sign out devices</button> ` + (x.id === S.storeId ? '' : x.active ? `<button class="btn sm red" data-act="storeActive" data-id="${x.id}" data-on="0">Deactivate</button>` : `<button class="btn sm green" data-act="storeActive" data-id="${x.id}" data-on="1">Reactivate</button>`) : '—']);
   return `<h3 class="sub">Stores</h3>${tbl(['Store', 'Status', 'Manager PIN', 'Actions (main admin)'], rows)}
   <div class="panel addstaff"><div class="row"><button class="btn gold" data-act="switchStore">${SESSION && SESSION.role === 'admin' ? 'Open another store' : 'Use another store on this device'}</button>${admin ? `<input id="newStoreName" class="inp" style="flex:1 1 220px" placeholder="New store name" maxlength="40"><button class="btn primary" data-act="addStore">Add Store</button>` : ''}</div>
   <p class="small muted">Each store has its own staff list, customer queue, Excel reports and manager PIN. All records are saved online, so every signed-in device sees the same data.</p></div>`;
@@ -1916,6 +1926,8 @@ document.addEventListener('click', async e => {
     case 'addStore': await storeAdmin('add'); break;
     case 'renameStore': await storeAdmin('rename', id); break;
     case 'resetStorePin': await storeAdmin('pin', id); break;
+    case 'signOutStore': if(await requireAdmin('Signing out devices needs the main admin PIN.')) await signOutStoreDevices(storeById(id), true); break;
+    case 'signOutAll': if(await requireManager()) await signOutStoreDevices(S.store, isAdmin()); break;
     case 'storeActive': await storeAdmin('active', id, b.dataset.on === '1'); break;
     case 'saveCloud': await saveCloud(); break;
     case 'checkCloud': toast('Checking connection…'); await checkCloud(); toast(CLOUD.ok ? 'Connected to the Netlify server.' : 'Not connected: ' + CLOUD.err, CLOUD.ok ? 'ok' : 'err', 6000); break;

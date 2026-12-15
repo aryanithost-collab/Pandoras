@@ -1,5 +1,5 @@
-import { env, json, authError, driveConfigured } from '../lib/common.mjs';
-import { dumpAll, gz } from '../lib/data.mjs';
+import { env, json, driveConfigured } from '../lib/common.mjs';
+import { dumpAll, gz, authCheck } from '../lib/data.mjs';
 
 /*
   POST /.netlify/functions/drive-backup
@@ -58,7 +58,7 @@ async function upload(token, parent, f) {
 
 export default async (req) => {
   if (req.method !== 'POST') return json(405, { ok: false, error: 'Use POST' });
-  const bad = authError(req); if (bad) return bad;
+  const bad = await authCheck(req); if (bad) return bad;
   if (!driveConfigured()) return json(500, { ok: false, error: 'Google Drive is not configured in Netlify (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN).' });
   let b; try { b = await req.json(); } catch (e) { return json(400, { ok: false, error: 'Invalid request' }); }
   const files = (Array.isArray(b.files) ? b.files : []).filter(f => f && f.name && f.base64).slice(0, 5);

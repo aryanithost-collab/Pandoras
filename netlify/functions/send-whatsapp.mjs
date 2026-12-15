@@ -1,4 +1,5 @@
-import { env, json, authError, waConfigured, cleanParam } from '../lib/common.mjs';
+import { env, json, waConfigured, cleanParam } from '../lib/common.mjs';
+import { authCheck } from '../lib/data.mjs';
 
 /*
   POST /.netlify/functions/send-whatsapp
@@ -13,7 +14,7 @@ const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 export default async (req) => {
   if (req.method !== 'POST') return json(405, { ok: false, error: 'Use POST' });
-  const bad = authError(req); if (bad) return bad;
+  const bad = await authCheck(req); if (bad) return bad;
   if (!waConfigured()) return json(500, { ok: false, error: 'WhatsApp is not configured in Netlify (WA_TOKEN, WA_PHONE_NUMBER_ID).' });
 
   let b; try { b = await req.json(); } catch (e) { return json(400, { ok: false, error: 'Invalid request' }); }

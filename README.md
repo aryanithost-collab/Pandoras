@@ -105,6 +105,9 @@ To restore: download the `.json.gz` from Drive, then in the app go to **Historic
 - **Main admin PIN** = `ADMIN_PIN` in Netlify. Works in every store and is the only PIN that can add, rename or deactivate stores, set store PINs, change report settings, download the complete backup and restore it.
 - **Store manager PIN**: set in the app (Manager Settings → Stores → Set PIN). Works only for its own store, on any device.
 - PINs are checked by your Netlify server. 6 wrong PINs in a row lock PIN entry for 5 minutes.
+- **Lost or stolen device:** Manager Settings → **Sign out all <store> devices** (store PIN), or as main admin Stores → **Sign out devices**. Every other device of that store must sign in again; the device you use stays signed in.
+- **Changing a store PIN** also signs out all other devices of that store.
+- Main-admin devices are not affected by either; to sign those out, change `PANDORAS_KEY` (this signs out every device).
 
 ## 8. Good to know
 

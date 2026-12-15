@@ -1,5 +1,6 @@
 import { getStore } from '@netlify/blobs';
 import zlib from 'node:zlib';
+import { json, env, tokenFrom } from './common.mjs';
 
 /* All shared records live in Netlify Blobs (store "pandoras"):
      config                 stores (names, PIN hashes), report settings
@@ -35,3 +36,22 @@ export async function dumpAll(s = db()) {
 }
 export const gz = obj => zlib.gzipSync(Buffer.from(JSON.stringify(obj)));
 export const gunzipJson = buf => JSON.parse((buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf).toString('utf8'));
+
+/* ---- device sessions that can be signed out ----
+   Store devices carry the store's session version (v). Raising st.tokVer signs out every
+   device of that store (used by "Sign out all devices" and whenever the store PIN changes). */
+export async function sessionFrom(req, s = db()) {
+  const t = tokenFrom(req);
+  if (!t) return null;
+  if (t.r === 'admin') return t;
+  const c = await getConfig(s);
+  const st = c.stores.find(x => x.id === t.s);
+  if (!st || st.active === false || (st.tokVer || 0) !== (t.v || 0)) return null;
+  return t;
+}
+/** For the report functions: any signed-in device whose sign-in is still valid. */
+export async function authCheck(req) {
+  if (!env('PANDORAS_KEY')) return json(500, { ok: false, error: 'PANDORAS_KEY is not set in Netlify environment variables.' });
+  if (!(await sessionFrom(req))) return json(401, { ok: false, error: 'Session expired – please sign in again.' });
+  return null;
+}
