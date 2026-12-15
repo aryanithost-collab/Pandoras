@@ -15,24 +15,42 @@ const isAdminPin = pin => !!env('ADMIN_PIN') && same(String(pin), env('ADMIN_PIN
 const storePinOk = (st, pin) => !!(st && st.pinHash && same(hashPin(pin, st.pinSalt), st.pinHash));
 const validDate = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d));
 
+/* ---- wrong-PIN protection ----
+   Lockouts are per device (client IP), so someone guessing PINs cannot lock out the real staff.
+   Each device gets 5 tries, then waits 5 min; every further lockout doubles the wait (max 24 h).
+   On top, each store accepts at most DAILY_WRONG_LIMIT wrong sign-in PINs per day from all devices
+   together. After that, new sign-ins to that store pause until tomorrow (signed-in devices keep working). */
+const TRIES = 5, BASE_LOCK_MS = 5 * 60000, MAX_LOCK_MS = DAY_MS, DAILY_WRONG_LIMIT = 100;
+const clientIp = (req, ctx) => String((ctx && ctx.ip) || req.headers.get('x-nf-client-connection-ip') || (req.headers.get('x-forwarded-for') || '').split(',')[0] || 'unknown').trim();
+const ipTag = ip => crypto.createHash('sha256').update('pandoras-ip:' + ip).digest('hex').slice(0, 20);
+const today = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);   // IST day
+const waitText = sec => sec >= 3600 ? `${Math.ceil(sec / 3600)} hours` : sec >= 120 ? `${Math.ceil(sec / 60)} minutes` : `${sec} seconds`;
+const tooMany = sec => json(429, { ok: false, error: `Too many wrong PINs from this device. Try again in ${waitText(sec)}.` });
+
 async function lockCheck(s, scope) {
   const f = await s.get('fail/' + scope, { type: 'json' });
   if (f && f.until > Date.now()) return Math.ceil((f.until - Date.now()) / 1000);
   return 0;
 }
 async function failed(s, scope) {
-  const f = (await s.get('fail/' + scope, { type: 'json' })) || { n: 0 };
-  f.n = (f.until && f.until < Date.now()) ? 1 : f.n + 1;
-  if (f.n >= 6) { f.until = Date.now() + 5 * 60000; f.n = 0; }
+  const f = (await s.get('fail/' + scope, { type: 'json' })) || { n: 0, strikes: 0 };
+  if (f.last && Date.now() - f.last > DAY_MS) { f.n = 0; f.strikes = 0; }   // a quiet day forgives old mistakes
+  f.n = (f.n || 0) + 1; f.last = Date.now();
+  if (f.n >= TRIES) { f.until = Date.now() + Math.min(BASE_LOCK_MS * 2 ** (f.strikes || 0), MAX_LOCK_MS); f.strikes = (f.strikes || 0) + 1; f.n = 0; }
   await s.setJSON('fail/' + scope, f);
   await new Promise(r => setTimeout(r, 400));
 }
+async function cleared(s, scope) { try { await s.delete('fail/' + scope); } catch (e) {} }
+const dayKey = sid => `fail/day/${sid}/${today()}`;
+async function dailyWrong(s, sid) { const d = await s.get(dayKey(sid), { type: 'json' }); return (d && d.n) || 0; }
+async function addDailyWrong(s, sid) { const n = (await dailyWrong(s, sid)) + 1; await s.setJSON(dayKey(sid), { n }); }
 
-export default async (req) => {
+export default async (req, context) => {
   if (req.method !== 'POST') return json(405, { ok: false, error: 'Use POST' });
   if (!env('PANDORAS_KEY') || !env('ADMIN_PIN')) return json(500, { ok: false, error: 'Set ADMIN_PIN and PANDORAS_KEY in Netlify → Environment variables, then redeploy.' });
   let b; try { b = await req.json(); } catch (e) { return json(400, { ok: false, error: 'Invalid request' }); }
   const s = db();
+  const ipt = ipTag(clientIp(req, context));
   const op = b.op;
 
   try {
@@ -43,10 +61,13 @@ export default async (req) => {
       const c = await getConfig(s); const pin = String(b.pin || '');
       const st = c.stores.find(x => x.id === b.storeId && x.active !== false);
       if (!st) return json(400, { ok: false, error: 'Please choose a store.' });
-      const wait = await lockCheck(s, st.id); if (wait) return json(429, { ok: false, error: `Too many wrong PINs. Try again in ${wait} seconds.` });
+      const scope = `${st.id}/${ipt}`;
+      const wait = await lockCheck(s, scope); if (wait) return tooMany(wait);
+      if (await dailyWrong(s, st.id) >= DAILY_WRONG_LIMIT) return json(429, { ok: false, error: 'Too many wrong PINs for this store today. New sign-ins are paused until tomorrow. Devices already signed in keep working.' });
       let role = null;
       if (isAdminPin(pin)) role = 'admin'; else if (storePinOk(st, pin)) role = 'manager';
-      if (!role) { await failed(s, st.id); return json(403, { ok: false, error: st.pinHash ? 'Incorrect PIN.' : 'This store has no manager PIN yet – sign in with the main admin PIN.' }); }
+      if (!role) { await failed(s, scope); await addDailyWrong(s, st.id); return json(403, { ok: false, error: st.pinHash ? 'Incorrect PIN.' : 'This store has no manager PIN yet – sign in with the main admin PIN.' }); }
+      await cleared(s, scope);
       // device session: admin devices may open any store; store devices only their own store
       const token = role === 'admin' ? signToken({ r: 'admin', s: '*', exp: Date.now() + 60 * DAY_MS }) : storeToken(st);
       return json(200, { ok: true, token, role, storeId: st.id, ...publicConfig(c) });
@@ -64,8 +85,8 @@ export default async (req) => {
 
     if (op === 'elevate') {   // check a manager / admin PIN typed on this device
       const c = await getConfig(s); const st = c.stores.find(x => x.id === sid); const pin = String(b.pin || '');
-      const scope = 'elev-' + (sid || 'x'); const wait = await lockCheck(s, scope);
-      if (wait) return json(429, { ok: false, error: `Too many wrong PINs. Try again in ${wait} seconds.` });
+      const scope = `elev-${sid || 'x'}/${ipt}`; const wait = await lockCheck(s, scope);
+      if (wait) return tooMany(wait);
       if (isAdminPin(pin)) return json(200, { ok: true, role: 'admin', adminToken: signToken({ r: 'admin', s: '*', exp: Date.now() + 30 * 60000 }) });
       if (!b.adminOnly && storePinOk(st, pin)) return json(200, { ok: true, role: 'manager' });
       await failed(s, scope);
@@ -132,8 +153,8 @@ export default async (req) => {
       const c = await getConfig(s); const st = c.stores.find(x => x.id === sid);
       if (!st) return json(404, { ok: false, error: 'Store not found' });
       if (!adminOk()) {
-        const wait = await lockCheck(s, 'elev-' + sid); if (wait) return json(429, { ok: false, error: `Too many wrong PINs. Try again in ${wait} seconds.` });
-        if (!storePinOk(st, b.pin)) { await failed(s, 'elev-' + sid); return json(403, { ok: false, error: 'Incorrect store PIN.' }); }
+        const scope = `elev-${sid}/${ipt}`; const wait = await lockCheck(s, scope); if (wait) return tooMany(wait);
+        if (!storePinOk(st, b.pin)) { await failed(s, scope); return json(403, { ok: false, error: 'Incorrect store PIN.' }); }
       }
       st.tokVer = (st.tokVer || 0) + 1;
       await s.setJSON('config', c);
