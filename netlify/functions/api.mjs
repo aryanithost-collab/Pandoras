@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { env, json, signToken, tokenFrom } from '../lib/common.mjs';
-import { db, getConfig, publicConfig, newStore, dumpAll, gz, gunzipJson } from '../lib/data.mjs';
+import { db, getConfig, publicConfig, newStore, dumpAll, gz, gunzipJson, sessionFrom } from '../lib/data.mjs';
 
 /*
   POST /.netlify/functions/api   { op, ... }
@@ -48,12 +48,12 @@ export default async (req) => {
       if (isAdminPin(pin)) role = 'admin'; else if (storePinOk(st, pin)) role = 'manager';
       if (!role) { await failed(s, st.id); return json(403, { ok: false, error: st.pinHash ? 'Incorrect PIN.' : 'This store has no manager PIN yet – sign in with the main admin PIN.' }); }
       // device session: admin devices may open any store; store devices only their own store
-      const token = signToken({ r: role === 'admin' ? 'admin' : 'store', s: role === 'admin' ? '*' : st.id, exp: Date.now() + 60 * DAY_MS });
+      const token = role === 'admin' ? signToken({ r: 'admin', s: '*', exp: Date.now() + 60 * DAY_MS }) : storeToken(st);
       return json(200, { ok: true, token, role, storeId: st.id, ...publicConfig(c) });
     }
 
     /* ---------- signed-in device ---------- */
-    const t = tokenFrom(req);
+    const t = await sessionFrom(req, s);
     if (!t) return json(401, { ok: false, error: 'Session expired – please sign in again.' });
     const sid = String(b.storeId || '');
     const canStore = id => t.s === '*' || t.s === id;
@@ -123,8 +123,21 @@ export default async (req) => {
       if (!st) return json(404, { ok: false, error: 'Store not found' });
       if (!adminOk()) { if (!storePinOk(st, b.oldPin)) return json(403, { ok: false, error: 'Current store PIN is incorrect.' }); }
       st.pinSalt = crypto.randomBytes(12).toString('hex'); st.pinHash = hashPin(b.pin, st.pinSalt);
+      st.tokVer = (st.tokVer || 0) + 1;   // a new PIN signs out every device of this store
       await s.setJSON('config', c);
-      return json(200, { ok: true, ...publicConfig(c) });
+      return json(200, { ok: true, ...publicConfig(c), ...keepSignedIn(t, st) });
+    }
+
+    if (op === 'signOutStore') {   // sign out every device of a store (lost or stolen tablet)
+      const c = await getConfig(s); const st = c.stores.find(x => x.id === sid);
+      if (!st) return json(404, { ok: false, error: 'Store not found' });
+      if (!adminOk()) {
+        const wait = await lockCheck(s, 'elev-' + sid); if (wait) return json(429, { ok: false, error: `Too many wrong PINs. Try again in ${wait} seconds.` });
+        if (!storePinOk(st, b.pin)) { await failed(s, 'elev-' + sid); return json(403, { ok: false, error: 'Incorrect store PIN.' }); }
+      }
+      st.tokVer = (st.tokVer || 0) + 1;
+      await s.setJSON('config', c);
+      return json(200, { ok: true, ...publicConfig(c), ...keepSignedIn(t, st) });
     }
 
     /* ---------- admin only ---------- */
@@ -162,4 +175,7 @@ export default async (req) => {
     return json(500, { ok: false, error: 'Server error: ' + (e.message || e) });
   }
 };
+const storeToken = st => signToken({ r: 'store', s: st.id, v: st.tokVer || 0, exp: Date.now() + 60 * DAY_MS });
+// the device that made the change stays signed in
+const keepSignedIn = (t, st) => (t.r === 'store' && t.s === st.id ? { token: storeToken(st) } : {});
 function tokenFromString(tok) { return tokenFrom({ headers: { get: () => 'Bearer ' + tok } }); }
